@@ -13,7 +13,7 @@ provider "aws" {
   region = "eu-central-1"
   default_tags {
     tags = {
-        Project = "ec2-backup-restore"
+      Project = "ec2-backup-restore"
     }
   }
 }
@@ -29,7 +29,7 @@ data "aws_ami" "al2023" {
   }
 
   filter {
-    name = "architecture"
+    name   = "architecture"
     values = ["arm64"]
   }
 }
@@ -64,21 +64,21 @@ resource "aws_iam_instance_profile" "ssm_instance" {
 }
 
 resource "aws_security_group" "instance" {
-  name = "ec2-backup-restore"
+  name        = "ec2-backup-restore-sg"
   description = "no inbound, outbound for SSM agent"
 }
 
 # Terraform removes AWS's default egress rule, so add it back
 resource "aws_vpc_security_group_egress_rule" "all_out" {
   security_group_id = aws_security_group.instance.id
-  cidr_ipv4 = "0.0.0.0/0"
-  ip_protocol = "-1" # all protocols
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "-1" # all protocols
 }
 
 resource "aws_instance" "test" {
-  ami           = data.aws_ami.al2023.id
-  instance_type = "t4g.nano"
-  iam_instance_profile = aws_iam_instance_profile.ssm_instance
+  ami                    = data.aws_ami.al2023.id
+  instance_type          = "t4g.nano"
+  iam_instance_profile   = aws_iam_instance_profile.ssm_instance.name
   vpc_security_group_ids = [aws_security_group.instance.id]
 
   # IMDSv2: credentials endpoint requires a token
@@ -89,7 +89,7 @@ resource "aws_instance" "test" {
   root_block_device {
     volume_type = "gp3"
     volume_size = 8
-    encrypted = true
+    encrypted   = true
   }
 
   # Throttle CPU instead of billing extra when credits run out
