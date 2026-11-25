@@ -10,7 +10,13 @@ use a cheap Linux instance (`t4g.nano`, Amazon Linux 2023).
 
 ```
 app/main.py        FastAPI app (runs locally, talks to AWS via boto3)
-terraform/main.tf  Target instance + IAM instance profile
+terraform/
+  terraform.tf     Terraform version + required providers
+  providers.tf     AWS provider config (region, default tags)
+  main.tf          AMI lookup + target instance
+  iam.tf           Instance role + profile for SSM
+  network.tf       Security group
+  outputs.tf       Values the API needs
 requirements.txt
 ```
 
