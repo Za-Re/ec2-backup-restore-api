@@ -46,6 +46,16 @@ aws ec2 enable-snapshot-block-public-access --state block-all-sharing
 
 Check it: `aws ec2 get-snapshot-block-public-access-state`
 
+### Dev setup
+
+Requires `terraform` and [`tflint`](https://github.com/terraform-linters/tflint) on PATH.
+
+```bash
+pip install pre-commit
+pre-commit install                      # fmt, validate, tflint run on every commit
+(cd terraform && terraform init && tflint --init)
+```
+
 ## Cost & teardown
 
 After every session do:

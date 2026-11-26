@@ -1,3 +1,4 @@
 boto3==1.44.11
 fastapi==0.165.0
 uvicorn==0.54.0
+pre_commit==4.7.0

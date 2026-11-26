@@ -1,0 +1,24 @@
+# Runs on every `git commit`. Manual run: pre-commit run --all-files
+repos:
+  - repo: local
+    hooks:
+      - id: terraform-fmt
+        name: terraform fmt
+        entry: terraform fmt -recursive terraform
+        language: system
+        files: \.tf$
+        pass_filenames: false
+
+      - id: terraform-validate
+        name: terraform validate
+        entry: terraform -chdir=terraform validate
+        language: system
+        files: \.tf$
+        pass_filenames: false
+
+      - id: tflint
+        name: tflint
+        entry: tflint --chdir=terraform
+        language: system
+        files: \.tf$
+        pass_filenames: false
