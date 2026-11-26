@@ -38,8 +38,11 @@ def get_instance(instance_id: str):
 
 PROJECT = "ec2-backup-restore"
 
+def all_tags(resource):
+    return {t["Key"]: t["Value"] for t in resource.get("Tags", [])}
+
 def snapshot_to_dict(s):
-    tags = {t["Key"]: t["Value"] for t in s.get("Tags", [])}
+    tags = all_tags(s)
     return {
         "snapshot_id": s["SnapshotId"],
         "instance_id": tags.get("InstanceId"),
@@ -53,6 +56,10 @@ def snapshot_to_dict(s):
 
 @app.get("/instances/{instance_id}/backups")
 def list_backups(instance_id: str):
+    """List backups of an instance, newest first.
+
+    Only snapshots created by this API are returned.
+    """
     resp = ec2.describe_snapshots(
         OwnerIds=["self"],
         Filters=[
@@ -65,6 +72,10 @@ def list_backups(instance_id: str):
 
 @app.get("/backups/{snapshot_id}")
 def get_backup(snapshot_id: str):
+    """Get one backup.
+
+    Returns 404 for snapshots not created by this API, even if they exist in the account.
+    """
     try:
         resp = ec2.describe_snapshots(SnapshotIds=[snapshot_id], OwnerIds=["self"])
     except ClientError as e:
@@ -76,8 +87,7 @@ def get_backup(snapshot_id: str):
         raise
 
     snap = resp["Snapshots"][0]
-    if snapshot_to_dict(snap)["instance_id"] is None or not any(
-        t["Key"] == "Project" and t["Value"] == PROJECT for t in snap.get("Tags", [])
-    ):
+    tags = all_tags(snap)
+    if tags.get("Project") != PROJECT or not tags.get("InstanceId"):
         raise HTTPException(404, f"Backup not found: {snapshot_id}")
     return snapshot_to_dict(snap)
