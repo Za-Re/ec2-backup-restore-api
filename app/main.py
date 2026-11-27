@@ -1,11 +1,55 @@
 import boto3
+import uuid
+from datetime import datetime, timezone
 from botocore.exceptions import ClientError
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from pydantic import BaseModel, Field
 
 app = FastAPI(title="EC2 Backup & Restore API")
 
 # Region and credentials come from ~/.aws (same as the CLI)
 ec2 = boto3.client("ec2")
+
+jobs = {}
+
+def start_job(background_tasks, kind, instance_id, fn, *args):
+    # ponytail: check-then-insert isn't atomic; two requests in the same instant could both pass
+    if any(j["instance_id"] == instance_id and j["status"] in ("pending", "running")
+            for j in jobs.values()):
+        raise HTTPException(409, f"Another job is already running for {instance_id}")
+
+    job_id = str(uuid.uuid4())
+    job = {
+        "job_id": job_id,
+        "type": kind,
+        "instance_id": instance_id,
+        "status": "pending",
+        "step": None,
+        "error": None,
+        "result": None,
+        "created_at": datetime.now(timezone.utc),
+    }
+    jobs[job_id] = job
+    background_tasks.add_task(run_job, job, fn, *args)
+    return {"job_id": job_id}
+
+def run_job(job, fn, *args):
+    job["status"] = "running"
+    try:
+        fn(job, *args)
+        job["status"] = "succeeded"
+        job["step"] = "done"
+    except Exception as e:
+        job["status"] = "failed"
+        job["error"] = str(e)
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: str):
+    """Status of a backup or restore job: pending, running, succeeded or failed."""
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, f"Job not found: {job_id}")
+    return job
 
 @app.get("/health")
 def health():
@@ -34,7 +78,6 @@ def get_instance(instance_id: str):
             for m in inst.get("BlockDeviceMappings", [])
         ],
     }
-
 
 PROJECT = "ec2-backup-restore"
 
@@ -91,3 +134,62 @@ def get_backup(snapshot_id: str):
     if tags.get("Project") != PROJECT or not tags.get("InstanceId"):
         raise HTTPException(404, f"Backup not found: {snapshot_id}")
     return snapshot_to_dict(snap)
+
+class BackupRequest(BaseModel):
+    stop_first: bool = False
+    description: str = Field("", max_length=255)
+
+def do_backup(job, instance_id, volume_id, description, stop_first):
+    if stop_first:
+        job["step"] = "stopping instance"
+        ec2.stop_instances(InstanceIds=[instance_id])
+        ec2.get_waiter("instance_stopped").wait(InstanceIds=[instance_id])
+
+    try:
+        job["step"] = "creating_snapshot"
+        snap = ec2.create_snapshot(
+            VolumeId=volume_id,
+            Description=description,
+            TagSpecifications=[{
+                "ResourceType": "snapshot",
+                "Tags": [
+                    {"Key": "Project", "Value": PROJECT},
+                    {"Key": "InstanceId", "Value": instance_id},
+                ]
+            }],
+        )
+        job["result"] = {"snapshot_id": snap["SnapshotId"]}
+    finally:
+        if stop_first:
+            ec2.start_instances(InstanceIds=[instance_id])
+
+    job["step"] = "waiting for snapshot to complete"
+    ec2.get_waiter("snapshot_completed").wait(
+        SnapshotIds=[snap["SnapshotId"]],
+        WaiterConfig={"Delay":15, "MaxAttempts": 240} # up to 1 hour- first snapshot might take long
+    )
+
+@app.post("/instances/{instance_id}/backups", status_code=202)
+def create_backup(instance_id: str, req: BackupRequest, background_tasks: BackgroundTasks):
+    """Start a backup of the instance's root volume. Returns a job id to poll.
+
+    The job succeeds once the snapshot is `completed` and safe to restore from.
+    With `stop_first`, a running instance is stopped for a consistent snapshot
+    and started again as soon as the snapshot is initiated.
+    """
+    inst = get_instance(instance_id)
+    root_volume = next(
+        (v for v in inst["volumes"] if v["device_name"] == inst["root_device_name"]),
+        None
+    )
+    if root_volume is None:
+        raise HTTPException(409, f"Instance has no root volume attached: {instance_id}")
+
+
+    return start_job(
+        background_tasks, "backup", instance_id, do_backup,
+        instance_id,
+        root_volume["volume_id"],
+        req.description or f"Backup of {instance_id}",
+        req.stop_first and inst["state"] == "running",
+    )
