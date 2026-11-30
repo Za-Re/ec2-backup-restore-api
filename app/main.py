@@ -97,21 +97,33 @@ def snapshot_to_dict(s):
         "size_gib": s["VolumeSize"],
     }
 
-@app.get("/instances/{instance_id}/backups")
-def list_backups(instance_id: str):
-    """List backups of an instance, newest first.
-
-    Only snapshots created by this API are returned.
-    """
-    resp = ec2.describe_snapshots(
-        OwnerIds=["self"],
-        Filters=[
-            {"Name": "tag:Project", "Values": [PROJECT]},
-            {"Name": "tag:InstanceId", "Values": [instance_id]},
-        ],
-    )
+def query_backups(instance_id=None):
+    filters = [{"Name": "tag:Project", "Values": [PROJECT]}]
+    if instance_id:
+        filters.append({"Name": "tag:InstanceId", "Values": [instance_id]})
+    # ponytail: single call, no pagination; fine for a few hundred snapshots
+    resp = ec2.describe_snapshots(OwnerIds=["self"], Filters=filters)
     snaps = sorted(resp["Snapshots"], key=lambda s: s["StartTime"], reverse=True)
     return [snapshot_to_dict(s) for s in snaps]
+
+
+@app.get("/backups")
+def list_all_backups():
+    """List all backups made by this API, across all instances, newest first.
+
+    Includes backups of instances that no longer exist; `instance_id` shows where each came from.
+    """
+    return query_backups()
+
+
+@app.get("/instances/{instance_id}/backups")
+def list_backups(instance_id: str):
+    """List backups of one instance, newest first.
+
+    Only snapshots created by this API are returned. Works for deleted instances too,
+    since backups outlive their instance.
+    """
+    return query_backups(instance_id)
 
 @app.get("/backups/{snapshot_id}")
 def get_backup(snapshot_id: str):
@@ -276,3 +288,22 @@ def restore(instance_id: str, req: RestoreRequest, background_tasks: BackgroundT
         req.snapshot_id,
         inst["state"] == "running",
     )
+
+@app.delete("/backups/{snapshot_id}", status_code=204)
+def delete_backup(snapshot_id: str):
+    """Delete a backup.
+
+    Only snapshots created by this API can be deleted; others return 404.
+    """
+    backup = get_backup(snapshot_id)
+    if backup["state"] == "pending":
+        raise HTTPException(409, f"Backup is still being created: {snapshot_id}")
+
+    try:
+        ec2.delete_snapshot(SnapshotId=snapshot_id)
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "InvalidSnapshot.InUse":
+            raise HTTPException(409, f"Backup is in use, e.g. by an AMI: {snapshot_id}")
+        raise
+
+ 
