@@ -10,6 +10,7 @@ app = FastAPI(title="EC2 Backup & Restore API")
 # Region and credentials come from ~/.aws (same as the CLI)
 ec2 = boto3.client("ec2")
 
+# ponytail: in-memory, lost on restart; DynamoDB + a queue if jobs must survive restarts
 jobs = {}
 
 def start_job(background_tasks, kind, instance_id, fn, *args):
@@ -151,6 +152,7 @@ class BackupRequest(BaseModel):
     stop_first: bool = False
     description: str = Field("", max_length=255)
 
+# ponytail: root volume only; data volumes are neither backed up nor restored. Use create_snapshots (multi-volume) if they matter
 def find_root_volume(inst):
     root = next(
         (v for v in inst["volumes"] if v["device_name"] == inst["root_device_name"]),
@@ -212,6 +214,7 @@ def create_backup(instance_id: str, req: BackupRequest, background_tasks: Backgr
 class RestoreRequest(BaseModel):
     snapshot_id: str
 
+# ponytail: on failure the instance is left stopped and a new volume may be orphaned (id in job result); clean up by hand
 def do_restore(job, instance_id, az, device, old_volume_id, snapshot_id, was_running):
     if was_running:
         job["step"] = "stopping instance"
