@@ -1,5 +1,6 @@
 # Latest Amazon Linux 2023 for ARM (matches t4g). SSM agent is preinstalled.
 data "aws_ami" "al2023" {
+  # use a specific AMI ID for production
   most_recent = true
   owners      = ["amazon"]
 
