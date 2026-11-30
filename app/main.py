@@ -139,6 +139,15 @@ class BackupRequest(BaseModel):
     stop_first: bool = False
     description: str = Field("", max_length=255)
 
+def find_root_volume(inst):
+    root = next(
+        (v for v in inst["volumes"] if v["device_name"] == inst["root_device_name"]),
+        None,
+    )
+    if root is None:
+        raise HTTPException(409, f"Instance has no root volume attached: {inst['instance_id']}")
+    return root
+
 def do_backup(job, instance_id, volume_id, description, stop_first):
     if stop_first:
         job["step"] = "stopping instance"
@@ -178,13 +187,7 @@ def create_backup(instance_id: str, req: BackupRequest, background_tasks: Backgr
     and started again as soon as the snapshot is initiated.
     """
     inst = get_instance(instance_id)
-    root_volume = next(
-        (v for v in inst["volumes"] if v["device_name"] == inst["root_device_name"]),
-        None
-    )
-    if root_volume is None:
-        raise HTTPException(409, f"Instance has no root volume attached: {instance_id}")
-
+    root_volume = find_root_volume(inst)
 
     return start_job(
         background_tasks, "backup", instance_id, do_backup,
@@ -192,4 +195,84 @@ def create_backup(instance_id: str, req: BackupRequest, background_tasks: Backgr
         root_volume["volume_id"],
         req.description or f"Backup of {instance_id}",
         req.stop_first and inst["state"] == "running",
+    )
+
+class RestoreRequest(BaseModel):
+    snapshot_id: str
+
+def do_restore(job, instance_id, az, device, old_volume_id, snapshot_id, was_running):
+    if was_running:
+        job["step"] = "stopping instance"
+        ec2.stop_instances(InstanceIds=[instance_id])
+        ec2.get_waiter("instance_stopped").wait(InstanceIds=[instance_id])
+
+    job["step"] = "creating volume from snapshot"
+    new_volume_id = ec2.create_volume(
+        SnapshotId=snapshot_id,
+        AvailabilityZone=az,
+        VolumeType="gp3",  # ponytail: hardcoded; copy the old volume's type if it isn't gp3
+        TagSpecifications=[{
+            "ResourceType": "volume",
+            "Tags": [
+                {"Key": "Project", "Value": PROJECT},
+                {"Key": "InstanceId", "Value": instance_id},
+                {"Key": "RestoredFrom", "Value": snapshot_id},
+            ],
+        }],
+    )["VolumeId"]
+    job["result"] = {"new_volume_id": new_volume_id, "old_volume_id": old_volume_id}
+    ec2.get_waiter("volume_available").wait(VolumeIds=[new_volume_id])
+
+    job["step"] = "detaching old root volume"
+    ec2.detach_volume(VolumeId=old_volume_id, InstanceId=instance_id)
+    ec2.get_waiter("volume_available").wait(VolumeIds=[old_volume_id])
+
+    try:
+        job["step"] = "attaching new root volume"
+        ec2.attach_volume(VolumeId=new_volume_id, InstanceId=instance_id, Device=device)
+        ec2.get_waiter("volume_in_use").wait(VolumeIds=[new_volume_id])
+    except Exception:
+        # Never leave the instance without a root volume
+        ec2.attach_volume(VolumeId=old_volume_id, InstanceId=instance_id, Device=device)
+        raise
+
+    # AttachVolume sets DeleteOnTermination=false; restore the launch default
+    ec2.modify_instance_attribute(
+        InstanceId=instance_id,
+        BlockDeviceMappings=[{"DeviceName": device, "Ebs": {"DeleteOnTermination": True}}],
+    )
+
+    if was_running:
+        job["step"] = "starting instance"
+        ec2.start_instances(InstanceIds=[instance_id])
+        ec2.get_waiter("instance_running").wait(InstanceIds=[instance_id])
+
+
+@app.post("/instances/{instance_id}/restore", status_code=202)
+def restore(instance_id: str, req: RestoreRequest, background_tasks: BackgroundTasks):
+    """Replace the instance's root volume with a new one built from a backup.
+
+    The instance is stopped during the restore and started again if it was running.
+    The old root volume is kept (detached) so the restore can be undone; its id is in
+    the job result. Delete it manually once you're happy with the restore.
+    """
+    inst = get_instance(instance_id)
+    backup = get_backup(req.snapshot_id)
+
+    if backup["instance_id"] != instance_id:
+        raise HTTPException(400, f"Backup {req.snapshot_id} belongs to {backup['instance_id']}")
+    if backup["state"] != "completed":
+        raise HTTPException(409, f"Backup is not completed yet: {backup['state']}")
+    if inst["state"] not in ("running", "stopped"):
+        raise HTTPException(409, f"Instance must be running or stopped, is {inst['state']}")
+    root_volume = find_root_volume(inst)
+
+    return start_job(
+        background_tasks, "restore", instance_id, do_restore,
+        instance_id,
+        inst["availability_zone"],
+        inst["root_device_name"],
+        root_volume["volume_id"],
+        req.snapshot_id,
+        inst["state"] == "running",
     )
